@@ -59,6 +59,8 @@ class Centralizer:
             'errors': 0
         }
 
+        successful_ids = []
+
         for idx, record in enumerate(records):
             # Periodically sleep for 1ms to yield the GIL to the main event loop thread
             if idx % 50 == 0:
@@ -71,7 +73,7 @@ class Centralizer:
             src_abs_path = None
             zip_handle = None
             
-            if source_type in ('macos_photos', 'amazon_photos'):
+            if source_type in ('macos_photos', 'amazon_photos', 'incremental_source', 'generic_folder'):
                 src_abs_path = os.path.join(record['source_root'], record['relative_path'])
             elif source_type == 'google_takeout':
                 if os.path.isabs(record['source_root']):
@@ -113,6 +115,7 @@ class Centralizer:
             # Avoid re-copying if the finalized file already exists
             if os.path.exists(target_path) and os.path.getsize(target_path) == record['file_size']:
                 stats['skipped_count'] += 1
+                successful_ids.append(record['file_id'])
                 if progress_callback:
                     progress_callback(
                         stats['copied_count'] + stats['skipped_count'],
@@ -157,6 +160,7 @@ class Centralizer:
                             )
                         
                         stats['copied_count'] += 1
+                        successful_ids.append(record['file_id'])
                     else:
                         if os.path.exists(temp_path):
                             os.remove(temp_path)
@@ -173,5 +177,14 @@ class Centralizer:
                     len(records),
                     stats['errors']
                 )
+
+            # Periodically mark as centralized
+            if len(successful_ids) >= 500:
+                self.registry.mark_as_centralized(successful_ids)
+                successful_ids = []
+
+        # Mark any remaining successful ids
+        if successful_ids:
+            self.registry.mark_as_centralized(successful_ids)
 
         return stats

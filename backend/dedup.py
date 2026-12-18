@@ -34,11 +34,13 @@ class Deduplicator:
         3. Source priority (macOS Photos > Amazon Photos > Google Takeout)
         """
         def sort_key(row):
+            is_cent = row.get('is_centralized') or 0
             size = row.get('file_size') or 0
             meta_score = self._get_metadata_score(row)
             source_prio = self._get_source_priority(row.get('source_type'))
-            # Sorting: Descending size, Descending meta_score, Ascending source_prio
-            return (-size, -meta_score, source_prio)
+            run_id = row.get('run_id') or 0
+            # Sorting: Descending is_centralized, Descending size, Descending meta_score, Ascending source_prio, Descending run_id
+            return (-is_cent, -size, -meta_score, source_prio, -run_id)
 
         sorted_rows = sorted(rows, key=sort_key)
         return sorted_rows[0]
@@ -86,7 +88,8 @@ class Deduplicator:
         cursor.execute("""
             SELECT file_id, filename, COALESCE(exif_date, takeout_json_date) as photo_date,
                    file_size, source_type, exif_date, takeout_json_date,
-                   latitude, longitude, camera_make, camera_model
+                   latitude, longitude, camera_make, camera_model,
+                   is_centralized, run_id
             FROM files 
             WHERE is_duplicate = 0
         """)

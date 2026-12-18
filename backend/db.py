@@ -61,10 +61,17 @@ class PhotosRegistry:
             camera_model TEXT,
             best_candidate_id INTEGER,
             is_duplicate INTEGER DEFAULT 0,
+            is_centralized INTEGER DEFAULT 0,
             FOREIGN KEY(run_id) REFERENCES pipeline_runs(run_id)
         )
         """)
         
+        # Check if is_centralized exists in files table (for older schemas)
+        cursor.execute("PRAGMA table_info(files)")
+        columns = [info[1] for info in cursor.fetchall()]
+        if 'is_centralized' not in columns:
+            cursor.execute("ALTER TABLE files ADD COLUMN is_centralized INTEGER DEFAULT 0")
+
         # Indexes for fast querying
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON files(sha256)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_files_date_name ON files(exif_date, filename)")
@@ -110,3 +117,11 @@ class PhotosRegistry:
         if row:
             return dict(row)
         return None
+
+    def mark_as_centralized(self, file_ids):
+        if not file_ids:
+            return
+        cursor = self.conn.cursor()
+        placeholders = ','.join(['?'] * len(file_ids))
+        cursor.execute(f"UPDATE files SET is_centralized = 1 WHERE file_id IN ({placeholders})", tuple(file_ids))
+        self.conn.commit()

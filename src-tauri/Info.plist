@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>AetherPhotos requires access to your Photos Library to scan and deduplicate your photos.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>AetherPhotos requires access to external drives to manage your centralized library.</string>
+</dict>
+</plist>

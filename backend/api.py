@@ -11,6 +11,20 @@ from dedup import Deduplicator
 from centralizer import Centralizer
 from fastapi.middleware.cors import CORSMiddleware
 
+import sys
+import threading
+
+def _watch_parent():
+    try:
+        # Blocks until stdin closes (parent process dies)
+        sys.stdin.read()
+    except Exception:
+        pass
+    finally:
+        os._exit(0)
+
+threading.Thread(target=_watch_parent, daemon=True).start()
+
 app = FastAPI(title="AetherPhotos API", description="Local backend sidecar for photos deduplication")
 
 # Enable CORS for Tauri custom schemes and localhost origins
@@ -95,7 +109,7 @@ def run_scan_worker(run_id: int, db_path: str, macos_dir: Optional[str], amazon_
                         camera_model=item['camera_model']
                     )
                     inserted += 1
-                    if inserted % 500 == 0:
+                    if inserted % 25 == 0:
                         registry.conn.commit()
                 registry.conn.commit()
             else:
@@ -129,7 +143,7 @@ def run_scan_worker(run_id: int, db_path: str, macos_dir: Optional[str], amazon_
                         exif_date=item['exif_date']
                     )
                     inserted += 1
-                    if inserted % 500 == 0:
+                    if inserted % 25 == 0:
                         registry.conn.commit()
                 registry.conn.commit()
             else:
@@ -167,7 +181,7 @@ def run_scan_worker(run_id: int, db_path: str, macos_dir: Optional[str], amazon_
                         longitude=item['longitude']
                     )
                     inserted += 1
-                    if inserted % 500 == 0:
+                    if inserted % 25 == 0:
                         registry.conn.commit()
                 registry.conn.commit()
             else:
@@ -207,25 +221,25 @@ async def scan_sources(request: ScanRequest, background_tasks: BackgroundTasks):
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='files'")
         if cursor.fetchone():
             # 1. macOS Photos
-            cursor.execute("SELECT DISTINCT source_root FROM files WHERE source_type = 'macos_photos'")
+            cursor.execute("SELECT DISTINCT source_root FROM files WHERE source_type = 'macos_photos' AND is_centralized = 0")
             row = cursor.fetchone()
             old_macos = row[0] if row else None
             if request.macos_dir != old_macos or not request.macos_dir:
-                cursor.execute("DELETE FROM files WHERE source_type = 'macos_photos'")
+                cursor.execute("DELETE FROM files WHERE source_type = 'macos_photos' AND is_centralized = 0")
                 
             # 2. Amazon Photos
-            cursor.execute("SELECT DISTINCT source_root FROM files WHERE source_type = 'amazon_photos'")
+            cursor.execute("SELECT DISTINCT source_root FROM files WHERE source_type = 'amazon_photos' AND is_centralized = 0")
             row = cursor.fetchone()
             old_amazon = row[0] if row else None
             if request.amazon_dir != old_amazon or not request.amazon_dir:
-                cursor.execute("DELETE FROM files WHERE source_type = 'amazon_photos'")
+                cursor.execute("DELETE FROM files WHERE source_type = 'amazon_photos' AND is_centralized = 0")
                 
             # 3. Google Takeout
-            cursor.execute("SELECT DISTINCT source_root FROM files WHERE source_type = 'google_takeout'")
+            cursor.execute("SELECT DISTINCT source_root FROM files WHERE source_type = 'google_takeout' AND is_centralized = 0")
             rows = cursor.fetchall()
             old_takeout = os.path.dirname(rows[0][0]) if rows else None
             if request.takeout_dir != old_takeout or not request.takeout_dir:
-                cursor.execute("DELETE FROM files WHERE source_type = 'google_takeout'")
+                cursor.execute("DELETE FROM files WHERE source_type = 'google_takeout' AND is_centralized = 0")
                 
         cursor.execute("DELETE FROM pipeline_runs")
         registry.conn.commit()
@@ -251,11 +265,120 @@ async def scan_sources(request: ScanRequest, background_tasks: BackgroundTasks):
         "run_id": run_id
     }
 
+class IncrementalScanRequest(BaseModel):
+    source_dir: str
+    dest_dir: str
+
+def run_incremental_scan_worker(run_id: int, db_path: str, source_dir: str):
+    registry = PhotosRegistry(db_path)
+    cursor = registry.conn.cursor()
+    
+    def is_cancelled() -> bool:
+        cursor.execute("SELECT status FROM pipeline_runs WHERE run_id = ?", (run_id,))
+        row = cursor.fetchone()
+        return row and row[0] == 'cancelled'
+        
+    try:
+        if not os.path.exists(source_dir):
+            raise Exception("Source directory does not exist")
+
+        # Auto-detect source type
+        is_macos = source_dir.endswith(".photoslibrary")
+        is_takeout = source_dir.endswith(".zip") or any(f.endswith(".zip") for f in os.listdir(source_dir) if os.path.isfile(os.path.join(source_dir, f)))
+        
+        source_type = "incremental_source"
+        scraper = None
+        
+        if is_macos:
+            source_type = "macos_photos"
+            scraper = macOSPhotosScraper(source_dir)
+            iterable = scraper.scan_metadata()
+        elif is_takeout:
+            source_type = "google_takeout"
+            scraper = GoogleTakeoutScraper(source_dir)
+            iterable = scraper.scan_zip_files()
+        else:
+            source_type = "generic_folder"
+            scraper = AmazonPhotosScraper(source_dir) # Reuse the generic file walker logic
+            iterable = scraper.scan_files()
+
+        inserted = 0
+        for item in iterable:
+            if is_cancelled():
+                return
+            
+            # Handle diff formats between scrapers
+            abs_path = None
+            if source_type == "google_takeout":
+                sha256 = None
+            else:
+                abs_path = os.path.join(source_dir, item['relative_path']) if source_type == "generic_folder" else os.path.join(source_dir, item['relative_path'])
+                sha256 = get_file_sha256(abs_path) if os.path.exists(abs_path) else None
+                
+            registry.add_file(
+                run_id=run_id,
+                source_type=source_type,
+                source_root=item.get('source_root', source_dir),
+                relative_path=item['relative_path'],
+                filename=item['filename'],
+                file_size=item['file_size'],
+                sha256=sha256,
+                exif_date=item.get('exif_date'),
+                takeout_json_date=item.get('takeout_json_date'),
+                latitude=item.get('latitude'),
+                longitude=item.get('longitude'),
+                camera_make=item.get('camera_make'),
+                camera_model=item.get('camera_model')
+            )
+            inserted += 1
+            if inserted % 25 == 0:
+                registry.conn.commit()
+        
+        registry.conn.commit()
+        
+        if is_cancelled():
+            return
+            
+        registry.complete_run(run_id, 'completed')
+    except Exception as e:
+        print(f"Incremental scan worker failed: {e}")
+        try:
+            registry.complete_run(run_id, 'failed')
+        except Exception:
+            pass
+    finally:
+        registry.close()
+
+@app.post("/scan_incremental")
+async def scan_incremental(request: IncrementalScanRequest, background_tasks: BackgroundTasks):
+    db_path = os.path.join(request.dest_dir, "registry.db")
+    
+    registry = PhotosRegistry(db_path)
+    run_id = registry.create_run()
+    registry.close()
+    
+    background_tasks.add_task(
+        run_incremental_scan_worker,
+        run_id,
+        db_path,
+        request.source_dir
+    )
+    
+    return {
+        "status": "success",
+        "message": "Incremental scan triggered successfully in background.",
+        "run_id": run_id
+    }
+
+class CancelRequest(BaseModel):
+    db_path: Optional[str] = None
+
 @app.post("/scan/cancel/{run_id}")
-async def cancel_scan(run_id: int):
-    if not os.path.exists(REGISTRY_DB_PATH):
+async def cancel_scan(run_id: int, request: CancelRequest = None):
+    target_db = request.db_path if request and request.db_path else REGISTRY_DB_PATH
+    if not os.path.exists(target_db):
         raise HTTPException(status_code=404, detail="Registry database not found.")
-    registry = PhotosRegistry(REGISTRY_DB_PATH)
+    registry = PhotosRegistry(target_db)
     cursor = registry.conn.cursor()
     cursor.execute("UPDATE pipeline_runs SET status = 'cancelled' WHERE run_id = ?", (run_id,))
     registry.conn.commit()
@@ -263,24 +386,33 @@ async def cancel_scan(run_id: int):
     return {"status": "success", "message": f"Scan run {run_id} marked for cancellation."}
 
 @app.get("/run/{run_id}")
-async def get_run_status(run_id: int):
-    if not os.path.exists(REGISTRY_DB_PATH):
+async def get_run_status(run_id: int, db_path: Optional[str] = None):
+    target_db = db_path or REGISTRY_DB_PATH
+    if not os.path.exists(target_db):
         raise HTTPException(status_code=404, detail="Registry database not found.")
-    registry = PhotosRegistry(REGISTRY_DB_PATH)
+    registry = PhotosRegistry(target_db)
     cursor = registry.conn.cursor()
     cursor.execute("SELECT status FROM pipeline_runs WHERE run_id = ?", (run_id,))
     row = cursor.fetchone()
-    registry.close()
     if row:
-        return {"status": "success", "run_id": run_id, "run_status": row[0]}
+        cursor.execute("SELECT count(*) FROM files WHERE run_id = ?", (run_id,))
+        count_row = cursor.fetchone()
+        scanned_count = count_row[0] if count_row else 0
+        registry.close()
+        return {"status": "success", "run_id": run_id, "run_status": row[0], "scanned_count": scanned_count}
+    registry.close()
     raise HTTPException(status_code=404, detail=f"Run ID {run_id} not found.")
 
+class DedupRequest(BaseModel):
+    db_path: Optional[str] = None
+
 @app.post("/dedup")
-async def deduplicate_assets():
-    if not os.path.exists(REGISTRY_DB_PATH):
+async def deduplicate_assets(request: DedupRequest = None):
+    target_db = request.db_path if request and request.db_path else REGISTRY_DB_PATH
+    if not os.path.exists(target_db):
         raise HTTPException(status_code=404, detail="Registry database not found. Scan first.")
         
-    registry = PhotosRegistry(REGISTRY_DB_PATH)
+    registry = PhotosRegistry(target_db)
     deduplicator = Deduplicator(registry)
     deduplicator.process_duplicates()
     
@@ -298,8 +430,9 @@ async def deduplicate_assets():
     }
 
 @app.get("/report")
-async def get_report():
-    if not os.path.exists(REGISTRY_DB_PATH):
+async def get_report(db_path: Optional[str] = None):
+    target_db = db_path or REGISTRY_DB_PATH
+    if not os.path.exists(target_db):
         return {
             "status": "success",
             "total_assets": 0,
@@ -309,7 +442,7 @@ async def get_report():
             "breakdown": []
         }
         
-    registry = PhotosRegistry(REGISTRY_DB_PATH)
+    registry = PhotosRegistry(target_db)
     cursor = registry.conn.cursor()
     
     # Restrict report queries to the active/latest pipeline run ID to prevent run crosstalk
@@ -370,14 +503,14 @@ copy_progress = {
     "errors": 0
 }
 
-def run_copy_worker(dest: str, takeout_zips_dir: Optional[str], dry_run: bool):
+def run_copy_worker(db_path: str, dest: str, takeout_zips_dir: Optional[str], dry_run: bool):
     global copy_progress
     copy_progress["status"] = "running"
     copy_progress["copied_count"] = 0
     copy_progress["total_to_copy"] = 0
     copy_progress["errors"] = 0
     
-    registry = PhotosRegistry(REGISTRY_DB_PATH)
+    registry = PhotosRegistry(db_path)
     try:
         centralizer = Centralizer(
             registry, 
@@ -398,9 +531,15 @@ def run_copy_worker(dest: str, takeout_zips_dir: Optional[str], dry_run: bool):
     finally:
         registry.close()
 
+class ExecuteRequest(BaseModel):
+    dest: str
+    no_dry_run: bool = False
+    db_path: Optional[str] = None
+
 @app.post("/execute")
 async def execute_centralization(request: ExecuteRequest, background_tasks: BackgroundTasks):
-    if not os.path.exists(REGISTRY_DB_PATH):
+    target_db = request.db_path if request and request.db_path else REGISTRY_DB_PATH
+    if not os.path.exists(target_db):
         raise HTTPException(status_code=404, detail="Registry database not found. Scan and dedup first.")
         
     global copy_progress
@@ -409,8 +548,9 @@ async def execute_centralization(request: ExecuteRequest, background_tasks: Back
         
     background_tasks.add_task(
         run_copy_worker,
+        target_db,
         request.dest,
-        request.takeout_zips_dir,
+        None,
         not request.no_dry_run
     )
     
@@ -423,4 +563,4 @@ async def get_execute_status():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=14214)

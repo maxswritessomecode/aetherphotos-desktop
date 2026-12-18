@@ -5,14 +5,7 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 
 type Step = "setup" | "dashboard" | "scan" | "report" | "execute";
 
-interface BreakdownItem {
-  source_type: string;
-  status: string;
-  count: number;
-  file_size: number;
-}
-
-const API_BASE = "http://localhost:8000";
+const API_BASE = "http://localhost:14214";
 
 function App() {
   // Navigation & Step control
@@ -20,7 +13,6 @@ function App() {
 
   // Configuration state
   const [destDir, setDestDir] = useState("/Volumes/T9_2T/Centralized Photos");
-  const [isConfigured, setIsConfigured] = useState(false);
 
   // New source state
   const [newSourceDir, setNewSourceDir] = useState("");
@@ -97,14 +89,19 @@ function App() {
     if (selected) setDestDir(selected);
   };
 
-  const handleNewSourceBrowse = async () => {
-    const selected = await browseLocation("Select New Photo Source", "", true);
+  const handleNewSourceBrowseFolder = async () => {
+    const selected = await browseLocation("Select New Photo Folder", "", true);
+    if (selected) setNewSourceDir(selected);
+  };
+
+  const handleNewSourceBrowseFile = async () => {
+    // macOS Photos Library is a package, which acts like a file in pickers
+    const selected = await browseLocation("Select Zip or Photos Library", "", false, ['zip', 'photoslibrary']);
     if (selected) setNewSourceDir(selected);
   };
 
   const configureLibrary = () => {
     if (!destDir) return;
-    setIsConfigured(true);
     setActiveStep("dashboard");
   };
 
@@ -125,7 +122,6 @@ function App() {
   const [execProgress, setExecProgress] = useState(0);
   const [execStatus, setExecStatus] = useState("Simulating copies...");
 
-  // Scan simulation fallback for stand-alone GUI review
   const startScan = async () => {
     if (!newSourceDir) {
       alert("Please select a source to import.");
@@ -138,7 +134,6 @@ function App() {
     isScanningRef.current = true;
 
     try {
-      // Attempt connection to the real Python Sidecar
       const response = await secureFetch(`${API_BASE}/scan_incremental`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -148,50 +143,72 @@ function App() {
         })
       });
       
-      if (response.ok) {
-        // ... (Real sidecar logic omitted for brevity, keeping simulator focus)
-        throw new Error("Force simulator for demo");
+      if (!response.ok) {
+        throw new Error("Failed to start scan");
       }
-    } catch (e) {
-      console.log("Real backend sidecar offline. Running premium UI simulator for incremental import...");
-    }
-
-    // High-Fidelity UI Simulator for Incremental Import (Fallback)
-    if (!isScanningRef.current) return;
-
-    // Simulate scanning a single new folder (e.g., 5,200 photos)
-    let count = 0;
-    const targetCount = 5240; // Mock new folder size
-
-    const scanInterval = setInterval(() => {
-      if (!isScanningRef.current) {
-        clearInterval(scanInterval);
-        return;
-      }
-      count += 150;
-      const currentCount = Math.min(count, targetCount);
-      setScannedCount(currentCount);
-      setScanProgress((currentCount / targetCount) * 100);
-
-      if (currentCount >= targetCount) {
-        clearInterval(scanInterval);
+      
+      const data = await response.json();
+      const runId = data.run_id;
+      setCurrentRunId(runId);
+      
+      // Poll for completion
+      const scanInterval = setInterval(async () => {
+        if (!isScanningRef.current) {
+          clearInterval(scanInterval);
+          return;
+        }
         
-        if (!isScanningRef.current) return;
+        try {
+          const statusRes = await secureFetch(`${API_BASE}/run/${runId}?db_path=${encodeURIComponent(`${destDir}/registry.db`)}`);
+          if (statusRes.ok) {
+            const statusData = await statusRes.json();
+            
+            if (statusData.scanned_count !== undefined) {
+              setScannedCount(statusData.scanned_count);
+            }
 
-        // Set incremental report stats
-        setNewUniqueCount(1140);
-        setNewDuplicateCount(4100);
-        setNewReclaimableBytes(14300000000); // ~14.3 GB
-        
-        setTimeout(() => {
-          if (isScanningRef.current) {
-            setActiveStep("report");
-            isScanningRef.current = false;
+            // Artificial progress animation for UX since backend doesn't expose total scan progress yet
+            setScanProgress(prev => (prev < 90 ? prev + (90 - prev) * 0.1 : 90));
+            
+            if (statusData.run_status === 'completed' || statusData.run_status === 'failed') {
+              clearInterval(scanInterval);
+              if (!isScanningRef.current) return;
+              
+              // Run dedup after scan
+              await secureFetch(`${API_BASE}/dedup`, { 
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ db_path: `${destDir}/registry.db` })
+              });
+              
+              // Fetch report stats
+              const reportRes = await secureFetch(`${API_BASE}/report?db_path=${encodeURIComponent(`${destDir}/registry.db`)}`);
+              if (reportRes.ok) {
+                const report = await reportRes.json();
+                
+                // For incremental, the "duplicates" are either duplicates within the source, 
+                // or duplicates against the central library.
+                setNewUniqueCount(report.unique_canonical);
+                setNewDuplicateCount(report.duplicates);
+                setNewReclaimableBytes(report.reclaimable_bytes);
+              }
+              
+              setActiveStep("report");
+              isScanningRef.current = false;
+            }
           }
-        }, 800);
-      }
-    }, 50);
-    simIntervalRef.current = scanInterval;
+        } catch (e) {
+          console.error("Error polling scan status:", e);
+        }
+      }, 1000);
+      
+      simIntervalRef.current = scanInterval;
+    } catch (e) {
+      console.error("Backend error:", e);
+      alert("Failed to connect to backend sidecar. Ensure it is running.");
+      setActiveStep("dashboard");
+      isScanningRef.current = false;
+    }
   };
 
   const cancelScan = async () => {
@@ -205,7 +222,9 @@ function App() {
     if (currentRunId !== null) {
       try {
         await secureFetch(`${API_BASE}/scan/cancel/${currentRunId}`, {
-          method: "POST"
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ db_path: `${destDir}/registry.db` })
         });
       } catch (e) {
         console.error("Error cancelling scan:", e);
@@ -222,28 +241,49 @@ function App() {
     setExecProgress(0);
     setExecStatus(noDryRun ? "Importing new photos..." : "Simulating dry-run import...");
 
-    // High-Fidelity UI Simulator for Copying
-    let copied = 0;
-    const totalToCopy = newUniqueCount;
-    const interval = setInterval(() => {
-      copied += 40;
-      const currentCopied = Math.min(copied, totalToCopy);
-      setCopiedCount(currentCopied);
-      
-      const progress = Math.min((currentCopied / totalToCopy) * 100, 100);
-      setExecProgress(progress);
-      
-      if (currentCopied >= totalToCopy) {
-        clearInterval(interval);
-        setExecStatus(noDryRun ? "Import complete!" : "Dry-run simulation complete! 0 errors.");
-        
-        if (noDryRun) {
-          // Update library stats
-          setTotalLibraryAssets(prev => prev + newUniqueCount);
-          setTotalLibrarySize(prev => prev + (newUniqueCount * 4500000)); // Mock average size
+    try {
+      await secureFetch(`${API_BASE}/execute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dest: destDir,
+          no_dry_run: noDryRun,
+          db_path: `${destDir}/registry.db`
+        })
+      });
+
+      const interval = setInterval(async () => {
+        try {
+          const res = await secureFetch(`${API_BASE}/execute/status`);
+          if (res.ok) {
+            const data = await res.json();
+            setCopiedCount(data.copied_count);
+            
+            if (data.total_to_copy > 0) {
+              setExecProgress((data.copied_count / data.total_to_copy) * 100);
+            }
+            
+            if (data.status === "completed" || data.status === "failed") {
+              clearInterval(interval);
+              setExecStatus(noDryRun ? "Import complete!" : `Dry-run simulation complete! ${data.errors} errors.`);
+              
+              if (noDryRun) {
+                // In a real app we'd fetch the total library stats from the DB here
+                setTotalLibraryAssets(prev => prev + data.copied_count);
+                // We don't have accurate size of the copied files in the status, so leave it or mock it
+                setTotalLibrarySize(prev => prev + (data.copied_count * 4500000));
+              }
+            }
+          }
+        } catch (e) {
+          console.error("Status polling failed", e);
         }
-      }
-    }, 50);
+      }, 500);
+
+    } catch (e) {
+      console.error("Execution failed", e);
+      setExecStatus("Import failed.");
+    }
   };
 
   const finishExecute = () => {
@@ -355,10 +395,13 @@ function App() {
                   className="source-input"
                   value={newSourceDir}
                   onChange={(e) => setNewSourceDir(e.target.value)}
-                  placeholder="Select a folder to import..."
+                  placeholder="Select a folder, zip, or Photos Library..."
                 />
-                <button className="btn btn-secondary" style={{ padding: "8px 12px", whiteSpace: "nowrap" }} onClick={handleNewSourceBrowse}>
-                  📂 Browse
+                <button className="btn btn-secondary" style={{ padding: "8px 12px", whiteSpace: "nowrap", marginLeft: "8px" }} onClick={handleNewSourceBrowseFolder}>
+                  📂 Browse Folder
+                </button>
+                <button className="btn btn-secondary" style={{ padding: "8px 12px", whiteSpace: "nowrap", marginLeft: "8px" }} onClick={handleNewSourceBrowseFile}>
+                  📦 Browse File
                 </button>
               </div>
             </div>
